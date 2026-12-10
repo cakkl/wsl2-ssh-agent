@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type config struct {
@@ -34,6 +36,8 @@ type config struct {
 	output string
 	// childPipe 是 daemonize 子进程的握手管道（fd 3）；前台模式为 nil
 	childPipe *os.File
+	// startLock 是启动期互斥锁：守护进程写完 pid 文件后释放（见 ready）
+	startLock *os.File
 }
 
 // shutdownGrace 是「收到信号后仍未退出」的兜底时限，必须大于关停路径上
@@ -149,8 +153,20 @@ func (c *config) start() context.Context {
 	// script output
 	c.output = fmt.Sprintf(getOutputFormat(c.format), shellQuote(c.socketPath))
 
+	// 子进程先接管握手管道：之后所有「把结果交给父进程」的路径都必须走它，
+	// 包括下面 already running 那条（否则父进程读到空输出，误判启动失败）。
+	if !parent {
+		c.childPipe = os.NewFile(3, "handshake")
+	}
+
 	// set up the log file
 	c.setupLogFile()
+
+	// 只有常驻进程才拿锁：父进程若也拿会与子进程互锁（父等握手、子等锁）。
+	// 父进程的检查只是快速路径，真正的互斥在子进程重新检查处。
+	if !parent || c.foreground {
+		c.startLock = acquireStartLock(c.socketPath)
+	}
 
 	// check if wsl2-ssh-agent is already running
 	serverPid := findDaemonPid(c.socketPath)
@@ -174,21 +190,16 @@ func (c *config) start() context.Context {
 	// avoid multiple start
 	if serverPid != -1 {
 		log.Printf("wsl2-ssh-agent (pid: %d) is already running; exit", serverPid)
-		fmt.Println(c.output)
+		// 子进程必须把脚本写进握手管道：父进程只凭管道内容判断启动是否成功
+		c.respond()
 		os.Exit(0)
 	}
 
 	// daemonize
-	if !c.foreground {
-		if parent {
-			log.Printf("daemonize: start")
-			startDaemonizing(os.Args[1:]...)
-			// startDaemonizing 不会返回
-		}
-
-		// 子进程：先保留握手管道与 stdio，等监听成功后再通知父进程（见 ready）。
-		// 这样「打印 export 行」就等价于「守护进程真的在监听」。
-		c.childPipe = os.NewFile(3, "handshake")
+	if !c.foreground && parent {
+		log.Printf("daemonize: start")
+		startDaemonizing(os.Args[1:]...)
+		// startDaemonizing 不会返回
 	}
 
 	// set up signal handlers
@@ -209,17 +220,16 @@ func (c *config) start() context.Context {
 }
 
 // ready 在监听成功之后调用：通知父进程、脱离终端。
-// 前台模式与「已有守护进程」路径不会走到这里，此时什么都不做。
+// 前台模式与「已有守护进程」路径不会走到这里，此时只释放启动锁。
 func (c *config) ready() {
+	// pid 文件已经写过（见 main），启动期到此结束，可以放开后来者
+	c.releaseStartLock()
+
 	if c.childPipe == nil {
 		return
 	}
 
-	if _, err := c.childPipe.WriteString(c.output); err != nil {
-		fatal("failed to notify the parent process: %s", err)
-	}
-	c.childPipe.Close()
-	c.childPipe = nil
+	c.respond()
 
 	// stdio 必须在通知之后关：监听失败时要能把它写到终端上
 	os.Stdin.Close()
@@ -230,6 +240,53 @@ func (c *config) ready() {
 		log.Printf("failed to setsid: %s", err)
 	}
 	log.Printf("daemonize: completed")
+}
+
+// respond 把要交给 shell eval 的脚本写给下游。
+// 子进程必须走握手管道（fd 3）：父进程只凭管道内容判断启动成功，
+// 写到 stdout 会让它读到空输出，报「daemon exited without reporting success」。
+func (c *config) respond() {
+	if c.childPipe == nil {
+		fmt.Println(c.output)
+		return
+	}
+
+	if _, err := c.childPipe.WriteString(c.output); err != nil {
+		fatal("failed to notify the parent process: %s", err)
+	}
+	c.childPipe.Close()
+	c.childPipe = nil
+}
+
+// startLockSuffix 是启动锁文件名后缀（与 socket 同目录）。
+const startLockSuffix = ".lock"
+
+// acquireStartLock 用 flock 把「检查是否在运行」到「bind + 写 pid 文件」变成原子段：
+// 否则并发启动（WSL 一次拉起多个登录 shell）时两者都去 bind，输者以 EADDRINUSE 退出。
+func acquireStartLock(socketPath string) *os.File {
+	path := socketPath + startLockSuffix
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		fatal("failed to open the start lock %s: %s", path, err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		fatal("failed to lock %s: %s", path, err)
+	}
+	return f
+}
+
+// releaseStartLock 释放启动锁。锁文件本身留着：flock 是内核状态，
+// 删文件会让持有者与后来者锁在不同 inode 上，反而失去互斥。
+func (c *config) releaseStartLock() {
+	if c.startLock == nil {
+		return
+	}
+	if err := unix.Flock(int(c.startLock.Fd()), unix.LOCK_UN); err != nil {
+		log.Printf("failed to release the start lock: %s", err)
+	}
+	c.startLock.Close()
+	c.startLock = nil
 }
 
 func (c *config) setupLogFile() {

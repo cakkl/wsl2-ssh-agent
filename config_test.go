@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -90,5 +93,72 @@ func TestPidFile(t *testing.T) {
 	removePidFile(socketPath)
 	if _, err := os.Stat(pidFilePath(socketPath)); !os.IsNotExist(err) {
 		t.Errorf("pid file should be removed, stat err = %v", err)
+	}
+}
+
+// TestConcurrentStart：并发启动时每个实例都要拿到 export 行并以 0 退出。
+// 回归两个 bug：子进程走 already running 分支时没写握手管道（父进程读到空输出）；
+// 以及「检查是否在运行」与 bind 非原子，输者以 EADDRINUSE 退出。
+func TestConcurrentStart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("需要 go build 出真实二进制，跳过短模式")
+	}
+
+	dir := t.TempDir()
+	writeDummyPowerShell(t, dir)
+	bin := filepath.Join(dir, "wsl2-ssh-agent")
+
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		t.Fatalf("go build: %v", err)
+	}
+
+	socket := filepath.Join(dir, "tmp.sock")
+	dummyPS := filepath.Join(dir, "powershell.exe")
+	t.Cleanup(func() {
+		_ = exec.Command(bin, "--stop", "--socket", socket).Run()
+	})
+
+	const n = 6
+	outs := make([]string, n)
+	errs := make([]string, n)
+	rcs := make([]int, n)
+
+	// 先让所有 goroutine 就位，再放行，尽量把启动挤在同一瞬间
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+
+			var out, errBuf bytes.Buffer
+			cmd := exec.Command(bin, "--socket", socket, "--powershell-path", dummyPS)
+			cmd.Stdout = &out
+			cmd.Stderr = &errBuf
+
+			<-gate
+			err := cmd.Run()
+			if ee, ok := err.(*exec.ExitError); ok {
+				rcs[i] = ee.ExitCode()
+			} else if err != nil {
+				rcs[i] = -1
+				errBuf.WriteString(err.Error())
+			}
+			outs[i] = out.String()
+			errs[i] = errBuf.String()
+		}(i)
+	}
+	close(gate)
+	wg.Wait()
+
+	for i := 0; i < n; i++ {
+		if rcs[i] != 0 {
+			t.Errorf("实例 %d 退出码 %d，stderr: %s", i, rcs[i], errs[i])
+		}
+		if !strings.Contains(outs[i], "SSH_AUTH_SOCK=") {
+			t.Errorf("实例 %d 没拿到 export 行\nstdout: %q\nstderr: %q", i, outs[i], errs[i])
+		}
 	}
 }
